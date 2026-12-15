@@ -4319,7 +4319,9 @@ async function parseCSV(buffer, filename, specOverride) {
       );
       continue;
     }
-    const overflow = !usedPositionalFallback && headerColCount > 0 ? Math.max(0, row.length - headerColCount) : 0;
+    let width = row.length;
+    while (width > headerColCount && (row[width - 1] ?? "").trim() === "") width--;
+    const overflow = !usedPositionalFallback && headerColCount > 0 ? Math.max(0, width - headerColCount) : 0;
     let description;
     let adjAmountIdx = mapping.amountIdx;
     let adjDebitIdx = mapping.debitIdx;
