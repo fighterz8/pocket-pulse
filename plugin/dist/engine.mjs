@@ -4335,13 +4335,13 @@ async function parseCSV(buffer, filename, specOverride) {
       );
       if (mapping.typeIdx !== originalTypeIdx) {
         warnings.push(
-          "Corrected the saved CSV format to use the explicit debit/credit indicator column."
+          "Pocket Pulse used this file's Debit/Credit column to tell money in from money out."
         );
       }
     }
     if (specOverride.preambleRows > 0) {
       warnings.push(
-        `Skipped ${specOverride.preambleRows} preamble row${specOverride.preambleRows > 1 ? "s" : ""} before the column header. This is normal for some bank exports (e.g. Bank of America).`
+        `Skipped ${specOverride.preambleRows} summary line${specOverride.preambleRows > 1 ? "s" : ""} above the column names. Some banks, like Bank of America, add these.`
       );
     }
   } else {
@@ -4368,13 +4368,13 @@ async function parseCSV(buffer, filename, specOverride) {
       usedPositionalFallback = true;
       heuristicPreambleRows = 0;
       warnings.push(
-        "No column headers detected \u2014 using positional column layout (Wells Fargo-style). Verify that amounts and descriptions look correct after upload."
+        "This file has no column names, so Pocket Pulse read the columns in Wells Fargo's order. Check a few amounts and descriptions in the Ledger."
       );
     } else {
       heuristicPreambleRows = headerRowIndex;
       if (headerRowIndex > 0) {
         warnings.push(
-          `Skipped ${headerRowIndex} preamble row${headerRowIndex > 1 ? "s" : ""} before the column header. This is normal for some bank exports (e.g. Bank of America).`
+          `Skipped ${headerRowIndex} summary line${headerRowIndex > 1 ? "s" : ""} above the column names. Some banks, like Bank of America, add these.`
         );
       }
       dataRows = records.slice(headerRowIndex + 1);
@@ -4390,7 +4390,7 @@ async function parseCSV(buffer, filename, specOverride) {
   const typeIdx = mapping.typeIdx;
   const paymentMeansCredit = typeIdx !== null && dataRows.some((row) => row[typeIdx]?.toLowerCase().trim() === "sale");
   const treatAmountAsSigned = specOverride !== void 0 && specOverride.signConvention === "signed";
-  const rowOffset = usedPositionalFallback ? 1 : 2;
+  const rowOffset = records.length - dataRows.length + 1;
   for (let i = 0; i < dataRows.length; i++) {
     const row = dataRows[i];
     const rowNum = i + rowOffset;
@@ -4398,7 +4398,7 @@ async function parseCSV(buffer, filename, specOverride) {
     const date = parseDate(rawDate, specOverride?.dateFormat);
     if (!date) {
       warnings.push(
-        `Row ${rowNum}: skipped \u2014 could not parse date "${rawDate}"`
+        `Skipped line ${rowNum}: Pocket Pulse can't read "${rawDate}" as a date.`
       );
       continue;
     }
@@ -4456,7 +4456,7 @@ async function parseCSV(buffer, filename, specOverride) {
     }
     if (isNaN(amount)) {
       warnings.push(
-        `Row ${rowNum}: skipped \u2014 could not parse amount`
+        `Skipped line ${rowNum}: Pocket Pulse can't read its amount.`
       );
       continue;
     }
