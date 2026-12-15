@@ -33,10 +33,10 @@ Then run `/pocket-pulse:money-review` for a guided review.
 
 ## Privacy
 
-Pocket Pulse runs on your computer, keeps your transactions in a local
+The plugin runs on your computer. It keeps your transactions in a local
 folder and never goes online. What it finds (merchants, amounts and dates)
-becomes part of your conversation with your AI agent, like anything else you
-share there.
+becomes part of your chat with your AI agent, like anything else you share
+there.
 
 Most agents keep it in `~/.pocketpulse/`, or the folder named by
 `POCKET_PULSE_DATA`. In Claude Code it is the plugin's data folder
