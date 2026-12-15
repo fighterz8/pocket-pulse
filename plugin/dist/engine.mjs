@@ -4721,6 +4721,41 @@ function detectLeaks(txns, options) {
   return leaks.sort((a, b) => b.recentSpend - a.recentSpend);
 }
 
+// shared/leakHunterRules.ts
+var HISTORY_MILESTONES = [
+  { days: 0, label: "day one", checks: "Repeated spending" },
+  { days: 90, label: "90 days", checks: "Subscriptions and bills" },
+  { days: 180, label: "6 months", checks: "Ended charges and price increases" },
+  { days: 365, label: "12 months", checks: "Yearly renewals" }
+];
+function lowerFirst(text) {
+  return text.charAt(0).toLowerCase() + text.slice(1);
+}
+function nextHistoryMilestone(days) {
+  return HISTORY_MILESTONES.find((milestone) => milestone.days > days);
+}
+function historyLimitation(days) {
+  if (days <= 0) return null;
+  const next = nextHistoryMilestone(days);
+  if (!next) return null;
+  return `With under ${next.label} of history, Leak Hunter can miss ${lowerFirst(next.checks)}.`;
+}
+var PRICE_INCREASE_MIN_PCT = 5;
+var PRICE_INCREASE_MIN_DOLLARS = 1;
+var PLAN_CHANGE_MIN_PCT = 50;
+function comparePrices(previous, current) {
+  const dollars = Math.round((current - previous) * 100) / 100;
+  const rawPct = dollars / previous * 100;
+  const isIncrease = rawPct >= PRICE_INCREASE_MIN_PCT && dollars >= PRICE_INCREASE_MIN_DOLLARS;
+  return {
+    dollars,
+    pct: Math.round(rawPct),
+    ...isIncrease && {
+      kind: rawPct > PLAN_CHANGE_MIN_PCT ? "plan_change" : "price_increase"
+    }
+  };
+}
+
 // server/leakHunter.ts
 var CADENCE_MONTHLY_FACTOR = {
   weekly: 4.333,
@@ -4747,9 +4782,6 @@ var MIN_REGULAR_GAP_SHARE = 0.7;
 var SAME_PRICE_TOLERANCE = 0.02;
 var STEADY_AMOUNT_TOLERANCE = 0.1;
 var MIN_STEADY_SHARE = 0.7;
-var PRICE_INCREASE_MIN_PCT = 5;
-var PRICE_INCREASE_MIN_DOLLARS = 1;
-var PLAN_CHANGE_MIN_PCT = 50;
 var FIXED_DAY_SPREAD = 3;
 var NEW_SUBSCRIPTION_WINDOW_DAYS = 75;
 var NEW_SUBSCRIPTION_PRIOR_HISTORY_DAYS = 60;
@@ -4828,6 +4860,18 @@ function roundMoney(value) {
 function formatMoney(value) {
   return `$${value.toFixed(2)}`;
 }
+var MONTH_NAMES2 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function formatDate(iso) {
+  const [year, month, day] = iso.split("-").map(Number);
+  return `${MONTH_NAMES2[month - 1]} ${day}, ${year}`;
+}
+var CADENCE_PHRASE = {
+  weekly: "every week",
+  biweekly: "every two weeks",
+  monthly: "every month",
+  quarterly: "every three months",
+  annual: "every year"
+};
 var BILL_PAY_PREFIX = /^(?:payment|pmt|paid)\s+to\s+(?:-\s*)?/i;
 var MASKED_ACCOUNT_TOKEN = /^(?:[x*]{2,}\d{2,}|#\d+)$/i;
 var CORPORATE_SUFFIX_TOKEN = /^(?:inc|llc|ltd|corp|co)\.?$/i;
@@ -4889,16 +4933,14 @@ function latestPriceChange(periods) {
   const current = periods[periods.length - 1];
   const previous = periods.slice(0, -1).reverse().find((period) => period.count >= 2);
   if (!current || !previous || previous.amount <= 0) return void 0;
-  const dollars = roundMoney(current.amount - previous.amount);
-  const rawPct = dollars / previous.amount * 100;
-  const isIncrease = rawPct >= PRICE_INCREASE_MIN_PCT && dollars >= PRICE_INCREASE_MIN_DOLLARS;
+  const { dollars, pct, kind } = comparePrices(previous.amount, current.amount);
   return {
     previousAmount: roundMoney(previous.amount),
     currentAmount: roundMoney(current.amount),
     changedOn: current.startDate,
-    pct: Math.round(rawPct),
+    pct,
     dollars,
-    kind: isIncrease ? rawPct > PLAN_CHANGE_MIN_PCT ? "plan_change" : "price_increase" : void 0
+    kind
   };
 }
 function evidenceTransactions(transactions) {
@@ -4936,17 +4978,14 @@ function buildCoverageMetadata(transactions, options = {}) {
   const coverageDays = startDate && endDate ? daysBetweenInclusive(startDate, endDate) : 0;
   const limitations = [];
   if (transactions.length === 0) {
-    limitations.push("Upload transaction history before running a leak hunt.");
+    limitations.push("No transactions yet. Upload a statement to start.");
   } else if (options.selectedAccountId !== void 0) {
-    limitations.push("This only reflects the selected account.");
+    limitations.push("Based on the selected account only.");
   } else if (accountIds.size === 1) {
-    limitations.push("This only reflects one imported account.");
+    limitations.push("Based on one account. Upload your other cards for the full picture.");
   }
-  if (coverageDays > 0 && coverageDays < 90) {
-    limitations.push(
-      "Less than 90 days of history can miss monthly subscriptions and stopped leaks."
-    );
-  }
+  const historyNote = historyLimitation(coverageDays);
+  if (historyNote) limitations.push(historyNote);
   return {
     startDate,
     endDate,
@@ -5253,19 +5292,21 @@ function buildFinding(group, shape, options) {
   if (priceChange?.kind) {
     const verb = priceChange.kind === "plan_change" ? "Plan changed" : "Price went up";
     evidence.push(
-      `${verb} from ${formatMoney(priceChange.previousAmount)} to ${formatMoney(priceChange.currentAmount)} on ${priceChange.changedOn} (+${priceChange.pct}%, +${formatMoney(priceChange.dollars)}).`
+      `${verb} from ${formatMoney(priceChange.previousAmount)} to ${formatMoney(priceChange.currentAmount)} on ${formatDate(priceChange.changedOn)} (+${priceChange.pct}%, +${formatMoney(priceChange.dollars)}).`
     );
   }
   evidence.push(
-    `Pattern repeats about ${cadence}; ${onSchedule} of ${gaps} gaps on schedule.`
+    `Charged about ${CADENCE_PHRASE[cadence]}; ${onSchedule} of ${gaps} repeat charges came on time.`
   );
   evidence.push(
     amountsVary ? `Amounts vary from ${formatMoney(lowest)} to ${formatMoney(highest)}, so this may be usage-based or more than one plan.` : lowest === highest ? `Charged ${formatMoney(lowest)} each time.` : `Amounts ranged from ${formatMoney(lowest)} to ${formatMoney(highest)}.`
   );
-  evidence.push(`Seen ${series.length} times from ${first.date} to ${latest.date}.`);
+  evidence.push(
+    `Seen ${series.length} times from ${formatDate(first.date)} to ${formatDate(latest.date)}.`
+  );
   if (leftOut > 0) {
     evidence.push(
-      `${leftOut} other ${leftOut === 1 ? "charge" : "charges"} from this merchant ${leftOut === 1 ? "is" : "are"} not part of this pattern.`
+      `${leftOut} other ${leftOut === 1 ? "charge" : "charges"} from this merchant ${leftOut === 1 ? "doesn't" : "don't"} follow a schedule.`
     );
   }
   return {
@@ -5320,8 +5361,13 @@ function transactionsOnOrBefore(transactions, asOfDate) {
     (txn) => !isValidIsoDate(txn.date) || txn.date <= asOfDate
   );
 }
-function mapRecentHabitFinding(leak, transactions) {
-  const dailyEvidence = leak.dailyAverage !== void 0 ? `Averages about ${roundMoney(leak.dailyAverage)} per day in the recent window.` : `Averages about ${roundMoney(leak.monthlyAmount)} per month in the recent window.`;
+var HABIT_BUCKET_EVIDENCE = {
+  micro_spend: "Many small purchases that add up.",
+  high_frequency_convenience: "Frequent dining, coffee or delivery purchases.",
+  repeat_discretionary: "Repeated purchases at the same merchant."
+};
+function mapRecentHabitFinding(leak, transactions, rangeDays) {
+  const dailyEvidence = leak.dailyAverage !== void 0 ? `Averages about ${formatMoney(leak.dailyAverage)} a day over the last ${rangeDays} days.` : `Averages about ${formatMoney(leak.monthlyAmount)} a month over the last ${rangeDays} days.`;
   return {
     id: `habit:${leak.merchantKey}:${leak.firstDate}:${leak.lastDate}`,
     merchantKey: leak.merchantKey,
@@ -5338,8 +5384,8 @@ function mapRecentHabitFinding(leak, transactions) {
     historicalTotal: leak.recentSpend,
     confidence: leak.confidence === "High" ? "high" : leak.confidence === "Medium" ? "medium" : "low",
     evidence: [
-      leak.label,
-      `Seen ${leak.occurrences} times from ${leak.firstDate} to ${leak.lastDate}.`,
+      HABIT_BUCKET_EVIDENCE[leak.bucket] ?? leak.label,
+      `Seen ${leak.occurrences} times from ${formatDate(leak.firstDate)} to ${formatDate(leak.lastDate)}.`,
       dailyEvidence
     ],
     transactions: evidenceTransactions(
@@ -5379,7 +5425,7 @@ function detectRecentHabitFindings(transactions, options = {}) {
   return detectLeaks(leakRows, {
     rangeDays,
     recurringMerchantKeys: options.recurringMerchantKeys
-  }).map((leak) => mapRecentHabitFinding(leak, normalizedWindowTransactions));
+  }).map((leak) => mapRecentHabitFinding(leak, normalizedWindowTransactions, rangeDays));
 }
 function detectRecurringLifecycleFindings(transactions, options = {}) {
   const coverage = buildCoverageMetadata(transactions, {
@@ -5418,7 +5464,7 @@ function detectNewSubscriptions(groups, options) {
       const monthlyGap = previous !== void 0 && Math.abs(daysBetween(previous.date, latest.date) - CADENCE_TARGET_DAYS.monthly) <= GAP_TOLERANCE_DAYS.monthly && Math.abs(latest.amount - previous.amount) <= Math.max(latest.amount, previous.amount) * SAME_PRICE_TOLERANCE;
       if (txns.length === 1 ? !knownSubscription : !(monthlyGap || trial)) return [];
       const amounts = txns.map((txn) => txn.amount);
-      const lead = trial ? `Started with ${formatMoney(first.amount)} on ${first.date}, then ${formatMoney(latest.amount)} on ${latest.date}: a trial that became a paid plan.` : monthlyGap ? `First charged ${formatMoney(first.amount)} on ${first.date}, then again a month later.` : `First charge from this subscription service: ${formatMoney(latest.amount)} on ${latest.date}.`;
+      const lead = trial ? `Started with ${formatMoney(first.amount)} on ${formatDate(first.date)}, then ${formatMoney(latest.amount)} on ${formatDate(latest.date)}: a trial that became a paid plan.` : monthlyGap ? `First charged ${formatMoney(first.amount)} on ${formatDate(first.date)}, then again a month later.` : `First charge from this subscription service: ${formatMoney(latest.amount)} on ${formatDate(latest.date)}.`;
       return [
         {
           id: `new:${seriesKey}:${first.date}`,
@@ -5478,7 +5524,7 @@ function findPossibleDuplicates(findings) {
           ...finding,
           duplicateOf: twins.map((other) => other.seriesKey),
           evidence: [
-            `Another ${twin.merchant} charge of ${formatMoney(twin.latestAmount)} repeats on its own ${twin.cadence} schedule since ${twin.firstSeen}; you may be paying twice.`,
+            `Another ${twin.merchant} charge of ${formatMoney(twin.latestAmount)} has come ${CADENCE_PHRASE[twin.cadence]} since ${formatDate(twin.firstSeen)}. You may be paying twice.`,
             ...finding.evidence
           ]
         }
