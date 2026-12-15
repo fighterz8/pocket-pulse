@@ -373,6 +373,26 @@ function isValidDate(year, month, day) {
   return d.getFullYear() === year && d.getMonth() === month - 1 && d.getDate() === day;
 }
 
+// shared/cardActivity.ts
+var CARD_ISSUER = /\b(?:amex|american express|capital one|chase|citi|citibank|discover|barclays|barclaycard|synchrony|apple card|goldman sachs|credit one|bank of america|wells fargo card)\b/;
+var CARD_WORD = /\bcredit (?:card|crd)\b|\bcrd\b|\bcard ?(?:pmt|pymt|payment|services?|svcs?|srvc)\b|\bcardmember\b|\bcardmbr\b|\bcc (?:pmt|payment)\b|\bvisa\b|\bmaster ?card\b|\bcrcardpmt\b/;
+var PAYMENT_WORD = /\b(?:e-?payment|epay|pmt|pymt|payment|autopay|auto pay)\b/;
+var NOT_CARD_PAYMENT = /\b(?:debit card|check ?card|loan|mortgage|mtg|lease|auto fin\w*|visa direct|master ?card send|pos|purchase)\b/;
+var PAYMENT_THANKS = /\bpayment\b.*\bthank\b/;
+function isCardPaymentText(description) {
+  const lower = description.toLowerCase();
+  if (NOT_CARD_PAYMENT.test(lower)) return false;
+  if (PAYMENT_THANKS.test(lower)) return true;
+  return PAYMENT_WORD.test(lower) && (CARD_WORD.test(lower) || CARD_ISSUER.test(lower));
+}
+var CARD_CASH_MOVE = /\bcash adv(?:ance)?\b|\batm\b|\bbalance (?:transfer|xfer)\b/;
+var FEE_WORD = /\bfees?\b/;
+function isCardCashMove(description) {
+  const lower = description.toLowerCase();
+  return CARD_CASH_MOVE.test(lower) && !FEE_WORD.test(lower);
+}
+var CARD_PAYMENT_BANK_REASON = "bank category \u2192 card payment";
+
 // server/classifier.ts
 var TRANSFER_KW = [
   "transfer",
@@ -400,15 +420,7 @@ var TRANSFER_KW = [
 ];
 var WIRE_WORD = /\bwire\b/;
 var P2P_DEBIT_EXEMPT = /* @__PURE__ */ new Set(["cash app", "cashapp", "venmo", "zelle"]);
-var CARD_ISSUER = /\b(?:amex|american express|capital one|chase|citi|citibank|discover|barclays|barclaycard|synchrony|apple card|goldman sachs|credit one|bank of america|wells fargo card)\b/;
-var CARD_WORD = /\bcredit (?:card|crd)\b|\bcrd\b|\bcard (?:pmt|pymt|payment)\b|\bcc (?:pmt|payment)\b/;
-var PAYMENT_WORD = /\b(?:e-?payment|epay|pmt|pymt|payment|autopay|auto pay)\b/;
-var NOT_CARD_PAYMENT = /\b(?:debit card|loan|mortgage|mtg|lease|auto fin\w*)\b/;
-function isCardPayment(lower) {
-  if (NOT_CARD_PAYMENT.test(lower)) return false;
-  if (/\bpayment\b.*\bthank you\b/.test(lower)) return true;
-  return PAYMENT_WORD.test(lower) && (CARD_WORD.test(lower) || CARD_ISSUER.test(lower));
-}
+var isCardPayment = isCardPaymentText;
 var INVESTMENT_TRANSFER = /\b(?:buy|sell) investment\b|\bbrokerage\b|\bmoneylink\b|\binvestment (?:contribution|purchase|transfer)\b/;
 var CATEGORY_RULES = [
   { category: "debt", transactionClass: "expense", recurrenceType: "recurring", confidence: 0.92, keywords: [
@@ -678,7 +690,11 @@ var CATEGORY_RULES = [
     "stop payment",
     "penalty",
     "fine ",
-    "bank charge"
+    "bank charge",
+    "interest charge",
+    "interest charged",
+    "finance charge",
+    "purchase interest"
   ] },
   { category: "entertainment", confidence: 0.75, keywords: [
     "theatre",
@@ -796,6 +812,12 @@ function classifyTransaction(rawDescription, amount) {
   outer: for (const rule of RULES) {
     for (let ki = 0; ki < rule.compiled.length; ki++) {
       if (!rule.compiled[ki].test(lower)) continue;
+      if (tc === "transfer" && rule.category === "debt" && rule.keywords[ki].includes("card") && isCardPayment(lower)) {
+        matchedRule = true;
+        labelConfidence = rule.confidence;
+        labelReason = `keyword "${rule.keywords[ki]}" \u2192 card payment`;
+        break outer;
+      }
       category = rule.category;
       matchedRule = true;
       labelConfidence = rule.confidence;
@@ -895,6 +917,108 @@ function getBankCategoryHint(rawCategory) {
   if (!rawCategory?.trim()) return null;
   return CATEGORY_HINTS.get(normalizeBankCategory(rawCategory)) ?? null;
 }
+function isCardPaymentBankCategory(rawCategory) {
+  if (!rawCategory?.trim()) return false;
+  return normalizeBankCategory(rawCategory) === "credit card payments";
+}
+
+// server/transactionDirection.ts
+var VALID_CLASSES = /* @__PURE__ */ new Set([
+  "income",
+  "expense",
+  "transfer",
+  "refund"
+]);
+function isClassCompatibleWithFlow(flowType, transactionClass) {
+  if (!VALID_CLASSES.has(transactionClass)) return false;
+  if (transactionClass === "transfer") return true;
+  if (flowType === "outflow") return transactionClass === "expense";
+  return transactionClass === "income" || transactionClass === "refund";
+}
+function reconcileTransactionDirection(input) {
+  const proposedIsCompatible = isClassCompatibleWithFlow(
+    input.flowType,
+    input.proposedClass
+  );
+  const fallbackIsCompatible = input.fallbackClass !== void 0 && isClassCompatibleWithFlow(input.flowType, input.fallbackClass);
+  let transactionClass;
+  if (proposedIsCompatible) {
+    transactionClass = input.proposedClass;
+  } else if (input.proposedClass === "expense" && input.flowType === "inflow") {
+    transactionClass = "refund";
+  } else if ((input.proposedClass === "income" || input.proposedClass === "refund") && input.flowType === "outflow") {
+    transactionClass = "expense";
+  } else if (fallbackIsCompatible) {
+    transactionClass = input.fallbackClass;
+  } else {
+    transactionClass = input.flowType === "inflow" ? "income" : "expense";
+  }
+  let category = proposedIsCompatible || VALID_CLASSES.has(input.proposedClass) ? input.proposedCategory : input.fallbackCategory ?? "other";
+  if (transactionClass === "income") category = "income";
+  if (transactionClass !== "income" && category === "income") category = "other";
+  return { transactionClass, category };
+}
+function reconcileAiTransactionClassification(input) {
+  const explicitCurrentClass = input.currentClassEvidence !== "provisional";
+  if (explicitCurrentClass && input.currentClass === "transfer") {
+    return {
+      transactionClass: "transfer",
+      category: input.proposedCategory === "income" ? input.currentCategory : input.proposedCategory
+    };
+  }
+  if (input.flowType === "inflow" && input.currentClass === "refund" && explicitCurrentClass) {
+    const category = input.proposedCategory === "income" ? input.currentCategory : input.proposedCategory;
+    return {
+      transactionClass: "refund",
+      category: category === "income" ? "other" : category
+    };
+  }
+  if (input.flowType === "inflow" && input.currentClassEvidence === "provisional" && input.proposedClass === "income") {
+    return {
+      transactionClass: "refund",
+      category: input.proposedCategory === "income" ? input.currentCategory : input.proposedCategory
+    };
+  }
+  return reconcileTransactionDirection({
+    flowType: input.flowType,
+    proposedClass: input.proposedClass,
+    proposedCategory: input.proposedCategory,
+    fallbackClass: input.currentClass,
+    fallbackCategory: input.currentCategory
+  });
+}
+
+// server/cardAccount.ts
+var CARD_RULE_REASON_PREFIX = "card account:";
+var INFLOW_PAYMENT = /\bpayments?\b|\bpymt\b|\bpmt\b|\bauto ?pay\b|\bthank ?you\b|\btransfer from\b|\bxfer from\b|\bdeposit\b|\be-?payment\b/;
+var CARD_CREDIT = /\brefund\b|\breturns?\b|\bcredit adj|\bstatement credit\b|\bcash ?back\b|\brewards?\b|\bredemption\b|\badjustment\b|\breversal\b|\bchargeback\b|\bmerchandise credit\b/;
+var PAYMENT_REVERSAL = /\bpayment (?:reversal|returned)\b|\breturned payment\b/;
+var CARD_INTEREST = /\binterest charge|\bpurchase interest\b|\binterest on (?:purchases|cash)\b|\bfinance charge\b|\binterest charged\b/;
+function cardAccountClassification(row) {
+  const lower = row.rawDescription.toLowerCase();
+  const hint = getBankCategoryHint(row.sourceCategory);
+  const spendCategory = (category) => category === "income" ? "other" : category;
+  const result = (transactionClass, category, why) => transactionClass === row.transactionClass && category === row.category ? null : { transactionClass, category, labelReason: `${CARD_RULE_REASON_PREFIX} ${why}` };
+  if (row.flowType === "outflow") {
+    if (PAYMENT_REVERSAL.test(lower)) return result("transfer", "other", "returned payment");
+    if (isCardCashMove(lower)) return result("transfer", "other", "cash advance or balance transfer");
+    if (CARD_INTEREST.test(lower)) return result("expense", "fees", "interest charge");
+    if (row.transactionClass !== "expense") {
+      const category = hint?.transactionClass === "expense" ? hint.category : spendCategory(row.category);
+      return result("expense", category, "purchase");
+    }
+    return null;
+  }
+  if (CARD_CREDIT.test(lower) || hint?.transactionClass === "refund") {
+    return result("refund", spendCategory(row.category), "refund or credit");
+  }
+  if (INFLOW_PAYMENT.test(lower) || hint?.transactionClass === "transfer" || row.transactionClass === "transfer") {
+    return result("transfer", "other", "payment to this card");
+  }
+  if (row.transactionClass === "refund") return null;
+  return result("refund", spendCategory(row.category), "refund or credit");
+}
+var DAY_MS = 24 * 60 * 60 * 1e3;
 
 // server/recurrenceDetector.ts
 var MONTHLY_FACTOR = {
@@ -991,73 +1115,21 @@ function recurrenceKey(merchant) {
   return k.replace(/\s+/g, " ").trim();
 }
 
-// server/transactionDirection.ts
-var VALID_CLASSES = /* @__PURE__ */ new Set([
-  "income",
-  "expense",
-  "transfer",
-  "refund"
-]);
-function isClassCompatibleWithFlow(flowType, transactionClass) {
-  if (!VALID_CLASSES.has(transactionClass)) return false;
-  if (transactionClass === "transfer") return true;
-  if (flowType === "outflow") return transactionClass === "expense";
-  return transactionClass === "income" || transactionClass === "refund";
-}
-function reconcileTransactionDirection(input) {
-  const proposedIsCompatible = isClassCompatibleWithFlow(
-    input.flowType,
-    input.proposedClass
-  );
-  const fallbackIsCompatible = input.fallbackClass !== void 0 && isClassCompatibleWithFlow(input.flowType, input.fallbackClass);
-  let transactionClass;
-  if (proposedIsCompatible) {
-    transactionClass = input.proposedClass;
-  } else if (input.proposedClass === "expense" && input.flowType === "inflow") {
-    transactionClass = "refund";
-  } else if ((input.proposedClass === "income" || input.proposedClass === "refund") && input.flowType === "outflow") {
-    transactionClass = "expense";
-  } else if (fallbackIsCompatible) {
-    transactionClass = input.fallbackClass;
-  } else {
-    transactionClass = input.flowType === "inflow" ? "income" : "expense";
-  }
-  let category = proposedIsCompatible || VALID_CLASSES.has(input.proposedClass) ? input.proposedCategory : input.fallbackCategory ?? "other";
-  if (transactionClass === "income") category = "income";
-  if (transactionClass !== "income" && category === "income") category = "other";
-  return { transactionClass, category };
-}
-function reconcileAiTransactionClassification(input) {
-  const explicitCurrentClass = input.currentClassEvidence !== "provisional";
-  if (explicitCurrentClass && input.currentClass === "transfer") {
-    return {
-      transactionClass: "transfer",
-      category: input.proposedCategory === "income" ? input.currentCategory : input.proposedCategory
-    };
-  }
-  if (input.flowType === "inflow" && input.currentClass === "refund" && explicitCurrentClass) {
-    const category = input.proposedCategory === "income" ? input.currentCategory : input.proposedCategory;
-    return {
-      transactionClass: "refund",
-      category: category === "income" ? "other" : category
-    };
-  }
-  if (input.flowType === "inflow" && input.currentClassEvidence === "provisional" && input.proposedClass === "income") {
-    return {
-      transactionClass: "refund",
-      category: input.proposedCategory === "income" ? input.currentCategory : input.proposedCategory
-    };
-  }
-  return reconcileTransactionDirection({
-    flowType: input.flowType,
-    proposedClass: input.proposedClass,
-    proposedCategory: input.proposedCategory,
-    fallbackClass: input.currentClass,
-    fallbackCategory: input.currentCategory
-  });
-}
-
 // server/classifyPipelineCore.ts
+function applyCardAccountRules(row, phase) {
+  if (row.accountKind !== "credit card" || row.userLabeled) return;
+  const next = cardAccountClassification(row);
+  if (!next) return;
+  row.transactionClass = next.transactionClass;
+  row.category = next.category;
+  row.classEvidence = "explicit";
+  row.labelReason = next.labelReason;
+  if (phase === "rules") {
+    const categoryNeedsAi = row.category === "other" && row.transactionClass !== "transfer";
+    row.aiAssisted = categoryNeedsAi;
+    row.needsAi = categoryNeedsAi;
+  }
+}
 function applyDirectionalOverride(row, proposedClass, proposedCategory, trust = "machine") {
   if (trust === "machine" && row.classEvidence === "explicit" && row.transactionClass === "transfer") {
     return;
@@ -1109,7 +1181,10 @@ async function runClassifyPipeline(rows, opts, { store, aiClassify }) {
         labelReason: "classifier error",
         aiAssisted: false,
         fromCache: false,
-        needsAi: true
+        needsAi: true,
+        accountKind: row.accountKind ?? null,
+        sourceCategory: row.sourceCategory,
+        userLabeled: false
       };
     }
     const flowType = row.ambiguous ? classification.flowType : inferFlowType(row.amount);
@@ -1171,12 +1246,16 @@ async function runClassifyPipeline(rows, opts, { store, aiClassify }) {
       recurrenceSource: bankRecurringEvidence ? "hint" : classification.recurrenceSource,
       labelSource: classification.labelSource,
       labelConfidence: bankHintApplied ? Math.max(classification.labelConfidence, bankHint?.confidence ?? 0) : classification.labelConfidence,
-      labelReason: bankHintApplied ? `bank category \u2192 ${directionalClassification.category}` : classification.labelReason,
+      labelReason: bankHintApplied ? directionalClassification.transactionClass === "transfer" && isCardPaymentBankCategory(row.sourceCategory) ? CARD_PAYMENT_BANK_REASON : `bank category \u2192 ${directionalClassification.category}` : classification.labelReason,
       aiAssisted,
       fromCache: false,
-      needsAi
+      needsAi,
+      accountKind: row.accountKind ?? null,
+      sourceCategory: row.sourceCategory,
+      userLabeled: false
     };
   });
+  for (const row of internal) applyCardAccountRules(row, "rules");
   try {
     const userRules = await store.getMerchantRules(opts.userId);
     if (userRules.size > 0) {
@@ -1199,6 +1278,7 @@ async function runClassifyPipeline(rows, opts, { store, aiClassify }) {
         row.labelReason = `user rule: ${key}`;
         row.aiAssisted = false;
         row.needsAi = false;
+        row.userLabeled = true;
       }
     }
   } catch {
@@ -1221,6 +1301,7 @@ async function runClassifyPipeline(rows, opts, { store, aiClassify }) {
           hit.category,
           hit.source === "manual" ? "user" : "machine"
         );
+        if (hit.source === "manual") row.userLabeled = true;
         row.recurrenceType = hit.recurrenceType;
         row.recurrenceSource = hit.recurrenceType === "recurring" ? "hint" : "none";
         row.labelConfidence = hit.labelConfidence;
@@ -1281,6 +1362,7 @@ async function runClassifyPipeline(rows, opts, { store, aiClassify }) {
     }
   }
   if (opts.skipAi || !aiClassify) {
+    for (const row of internal) applyCardAccountRules(row, "rules");
     return internal.map((row) => ({
       merchant: row.merchant,
       amount: row.amount,
@@ -1380,6 +1462,7 @@ async function runClassifyPipeline(rows, opts, { store, aiClassify }) {
       }
     }
   }
+  for (const row of internal) applyCardAccountRules(row, "final");
   return internal.map((row) => ({
     merchant: row.merchant,
     amount: row.amount,
