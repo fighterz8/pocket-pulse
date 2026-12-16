@@ -393,6 +393,16 @@ function isCardCashMove(description) {
 }
 var CARD_PAYMENT_BANK_REASON = "bank category \u2192 card payment";
 
+// server/moneyInWords.ts
+var PAY_WORDS = /\b(?:salary|payroll|paycheck|wages|direct dep(?:osit)?|dir dep|regular income|benefits?|pension|social security|veteran affairs|dept\. of veterans|department of veteran|thrift savings|adp|paychex|gusto|paylocity|paycom|trinet|justworks|insperity|rippling|ceridian|dayforce|ultipro|paycor|onpay|zenefits|intuit payroll|quickbooks payroll|square payroll)\b/;
+function hasPayWords(description) {
+  return PAY_WORDS.test(description.toLowerCase());
+}
+var PAYMENT_APP_MONEY = /\b(?:apple cash|apple pay|google pay|samsung pay|venmo|zelle|cash ?app|square cash|paypal|western union|moneygram|remittance|wise transfer|revolut|p2p|peer transfer|mobile (?:check )?deposit|remote deposit|e-?deposit|wire)\b/;
+function isPaymentAppMoney(description) {
+  return PAYMENT_APP_MONEY.test(description.toLowerCase());
+}
+
 // server/classifier.ts
 var TRANSFER_KW = [
   "transfer",
@@ -774,7 +784,7 @@ function classifyTransaction(rawDescription, amount) {
   let classEvidence = "heuristic";
   let matchedRule = false;
   let labelConfidence = 0.92;
-  if (TRANSFER_KW.some((kw) => lower.includes(kw)) || WIRE_WORD.test(lower)) {
+  if (TRANSFER_KW.some((kw) => lower.includes(kw)) || WIRE_WORD.test(lower) || amount > 0 && isPaymentAppMoney(lower) && !hasPayWords(lower)) {
     const exempt = isDebit && [...P2P_DEBIT_EXEMPT].some((kw) => lower.includes(kw));
     if (!exempt) {
       tc = "transfer";
@@ -791,7 +801,9 @@ function classifyTransaction(rawDescription, amount) {
     tc = "refund";
     classEvidence = "explicit";
   }
-  if (tc !== "transfer" && tc !== "refund" && amount >= 0 && INCOME_KW.some((kw) => lower.includes(kw))) {
+  const payWords = hasPayWords(lower);
+  const hasIncomeCtx = payWords || INCOME_KW.some((kw) => lower.includes(kw));
+  if (tc !== "transfer" && tc !== "refund" && amount >= 0 && hasIncomeCtx) {
     tc = "income";
     category = "income";
     classEvidence = "explicit";
@@ -803,13 +815,13 @@ function classifyTransaction(rawDescription, amount) {
     classEvidence = "explicit";
     labelReason = "direction-hint correction";
   }
-  const hasIncomeCtx = INCOME_KW.some((kw) => lower.includes(kw));
   if (/(^|\s)credit($|\s)/.test(lower) && amount > 0 && !hasIncomeCtx && tc !== "transfer") {
     tc = "refund";
     classEvidence = "explicit";
   }
   if (tc === "transfer" && directionHint) flowType = directionHint;
-  outer: for (const rule of RULES) {
+  const payIncome = tc === "income" && amount >= 0 && payWords;
+  outer: for (const rule of payIncome ? [] : RULES) {
     for (let ki = 0; ki < rule.compiled.length; ki++) {
       if (!rule.compiled[ki].test(lower)) continue;
       if (tc === "transfer" && rule.category === "debt" && rule.keywords[ki].includes("card") && isCardPayment(lower)) {
