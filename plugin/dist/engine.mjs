@@ -398,6 +398,13 @@ var PAY_WORDS = /\b(?:salary|payroll|paycheck|wages|direct dep(?:osit)?|dir dep|
 function hasPayWords(description) {
   return PAY_WORDS.test(description.toLowerCase());
 }
+var EARNED_INTEREST = /\binterest (?:paid|earned|credit(?:ed)?|deposit|income)\b|\bdividends?\b/;
+function isEarnedInterest(description) {
+  return EARNED_INTEREST.test(description.toLowerCase());
+}
+function wordsSayMoneyIn(description) {
+  return hasPayWords(description) || isEarnedInterest(description);
+}
 var PAYMENT_APP_MONEY = /\b(?:apple cash|apple pay|google pay|samsung pay|venmo|zelle|cash ?app|square cash|paypal|western union|moneygram|remittance|wise transfer|revolut|p2p|peer transfer|mobile (?:check )?deposit|remote deposit|e-?deposit|wire)\b/;
 function isPaymentAppMoney(description) {
   return PAYMENT_APP_MONEY.test(description.toLowerCase());
@@ -745,17 +752,7 @@ var RULES = CATEGORY_RULES.map((r) => ({ ...r, compiled: r.keywords.map(re) }));
 var NON_EXP = /* @__PURE__ */ new Set(["transfers", "income", "other"]);
 var EXP_CATS = new Set(CATEGORY_RULES.map((r) => r.category).filter((c) => !NON_EXP.has(c)));
 var REFUND_KW = ["refund", "return credit", "credit adj", "reversal", "chargeback", "adjustment cr"];
-var INCOME_KW = [
-  "deposit",
-  "payment received",
-  "direct dep",
-  "ach credit",
-  "wire from",
-  "invoice",
-  "dividend",
-  "interest paid",
-  "interest earned"
-];
+var INCOME_KW = ["deposit", "payment received", "direct dep", "ach credit", "wire from", "invoice"];
 var REC_INC_KW = [
   "salary",
   "payroll",
@@ -802,7 +799,8 @@ function classifyTransaction(rawDescription, amount) {
     classEvidence = "explicit";
   }
   const payWords = hasPayWords(lower);
-  const hasIncomeCtx = payWords || INCOME_KW.some((kw) => lower.includes(kw));
+  const earnedInterest = isEarnedInterest(lower);
+  const hasIncomeCtx = payWords || earnedInterest || INCOME_KW.some((kw) => lower.includes(kw));
   if (tc !== "transfer" && tc !== "refund" && amount >= 0 && hasIncomeCtx) {
     tc = "income";
     category = "income";
@@ -867,10 +865,11 @@ function classifyTransaction(rawDescription, amount) {
   }
   if (tc === "refund" && category === "income") category = "other";
   const unresolvedCategory = category === "other" && tc !== "transfer";
-  const aiAssisted = !matchedRule && tc !== "transfer" && (unresolvedCategory || recurrenceType === "one-time" && !directionHint);
+  const incomeWords = tc === "income" && (payWords || earnedInterest);
+  const aiAssisted = !matchedRule && tc !== "transfer" && !incomeWords && (unresolvedCategory || recurrenceType === "one-time" && !directionHint);
   if (!matchedRule) {
     labelConfidence = aiAssisted ? 0.55 : 0.75;
-    labelReason = aiAssisted ? "no keyword matched" : `amount-sign \u2192 ${category}`;
+    labelReason = aiAssisted ? "no keyword matched" : incomeWords ? `${payWords ? "pay" : "interest or dividend"} words \u2192 income` : `amount-sign \u2192 ${category}`;
   }
   return {
     transactionClass: tc,
@@ -1237,7 +1236,8 @@ async function runClassifyPipeline(rows, opts, { store, aiClassify }) {
       fallbackCategory: unverifiedIncome ? "other" : flowType === "inflow" ? "income" : "other"
     });
     const categoryNeedsAi = directionalClassification.category === "other" && directionalClassification.transactionClass !== "transfer";
-    let aiAssisted = classification.aiAssisted || (row.ambiguous ?? false) || categoryNeedsAi;
+    const directionFromWords = directionalClassification.transactionClass === "income" && wordsSayMoneyIn(row.rawDescription);
+    let aiAssisted = classification.aiAssisted || (row.ambiguous ?? false) && !directionFromWords || categoryNeedsAi;
     if (directionalClassification.transactionClass === "transfer") {
       aiAssisted = false;
     } else if (bankHintApplied && directionalClassification.transactionClass === "income" && directionalClassification.category === "income") {
