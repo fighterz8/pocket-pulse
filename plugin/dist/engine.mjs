@@ -4143,6 +4143,7 @@ var parse = function(data, opts = {}) {
 
 // server/csvLimits.ts
 var MAX_CSV_RECORD_SIZE = 64 * 1024;
+var MAX_ABS_AMOUNT = 999999999999e-2;
 
 // server/csvParser.ts
 var DATE_PATTERNS = [
@@ -4277,6 +4278,10 @@ function specToMapping(spec) {
     categoryIdx: null
   };
 }
+function parseErrorCode(error) {
+  const code = error?.code;
+  return typeof code === "string" && /^[A-Z_]{1,64}$/.test(code) ? code : "unknown error";
+}
 async function parseCSV(buffer, filename, specOverride) {
   if (buffer.length === 0) {
     return { ok: false, error: `File "${filename}" is empty` };
@@ -4287,7 +4292,7 @@ async function parseCSV(buffer, filename, specOverride) {
     return { ok: false, error: `File "${filename}" is empty` };
   }
   console.log(
-    `[csvParser] parsing "${filename}" \u2014 buffer=${buffer.length}B content=${content.length}ch lineEnding=${content.includes("\r\n") ? "CRLF" : "LF"}`
+    `[csvParser] parsing buffer=${buffer.length}B content=${content.length}ch lineEnding=${content.includes("\r\n") ? "CRLF" : "LF"}`
   );
   let records;
   try {
@@ -4299,7 +4304,7 @@ async function parseCSV(buffer, filename, specOverride) {
     });
   } catch (firstErr) {
     console.warn(
-      `[csvParser] strict parse failed for "${filename}", retrying with relax_quotes. Error: ${firstErr instanceof Error ? firstErr.message : String(firstErr)}`
+      `[csvParser] strict parse failed (${parseErrorCode(firstErr)}), retrying with relax_quotes`
     );
     try {
       records = parse(content, {
@@ -4309,11 +4314,11 @@ async function parseCSV(buffer, filename, specOverride) {
         trim: true,
         max_record_size: MAX_CSV_RECORD_SIZE
       });
-      console.log(`[csvParser] relax_quotes retry succeeded for "${filename}"`);
+      console.log("[csvParser] relax_quotes retry succeeded");
     } catch (secondErr) {
       const msg = secondErr instanceof Error ? secondErr.message : String(secondErr);
       console.error(
-        `[csvParser] both parse attempts failed for "${filename}": ${msg}`
+        `[csvParser] both parse attempts failed (${parseErrorCode(secondErr)})`
       );
       return {
         ok: false,
@@ -4466,9 +4471,15 @@ async function parseCSV(buffer, filename, specOverride) {
     } else {
       amount = NaN;
     }
-    if (isNaN(amount)) {
+    if (!Number.isFinite(amount)) {
       warnings.push(
         `Skipped line ${rowNum}: Pocket Pulse can't read its amount.`
+      );
+      continue;
+    }
+    if (Math.abs(Math.round(amount * 100) / 100) > MAX_ABS_AMOUNT) {
+      warnings.push(
+        `Skipped line ${rowNum}: its amount is too large to be a transaction.`
       );
       continue;
     }
