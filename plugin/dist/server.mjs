@@ -37199,10 +37199,29 @@ var AgentToolError = class extends Error {
 var SECTION_LIMIT = 12;
 var EVIDENCE_TRANSACTION_LIMIT = 36;
 var round = (value) => Math.round(value * 100) / 100;
-function compactFinding(finding) {
+var AGENT_MERCHANT_MAX = 80;
+function agentMerchantName(merchant) {
+  const name = merchant.replace(/(?<![a-z])[x*]+-?\d{2,}/gi, " ").replace(/#\s*\d+/g, " ").replace(/\d{4,}/g, " ").replace(/\s+/g, " ").trim();
+  if (!name) return "Unnamed merchant";
+  if (name.length <= AGENT_MERCHANT_MAX) return name;
+  const cut = name.slice(0, AGENT_MERCHANT_MAX);
+  const lastSpace = cut.lastIndexOf(" ");
+  return (lastSpace >= AGENT_MERCHANT_MAX / 2 ? cut.slice(0, lastSpace) : cut).trim();
+}
+function findingNames(report) {
+  const findings = [...Object.values(report.sections).flat(), ...report.setAside];
+  return new Map(findings.map((finding) => [finding.seriesKey, finding.merchant]));
+}
+function agentEvidence(lines, finding, names) {
+  const quoted = [finding.merchant, ...(finding.duplicateOf ?? []).flatMap((key) => names.get(key) ?? [])];
+  const changed = [...new Set(quoted)].filter((name) => agentMerchantName(name) !== name).sort((a, b) => b.length - a.length);
+  if (changed.length === 0) return lines;
+  return lines.map((line) => changed.reduce((text, name) => text.split(name).join(agentMerchantName(name)), line));
+}
+function compactFinding(finding, names = /* @__PURE__ */ new Map()) {
   return {
     series_key: finding.seriesKey,
-    merchant: finding.merchant,
+    merchant: agentMerchantName(finding.merchant),
     kind: finding.kind,
     status: finding.status,
     cadence: finding.cadence ?? null,
@@ -37224,7 +37243,7 @@ function compactFinding(finding) {
     ...finding.amountsVary && { amounts_vary: true },
     ...finding.duplicateOf && { looks_like: finding.duplicateOf },
     ...finding.decision && { your_decision: finding.decision },
-    why: finding.evidence.slice(0, 3)
+    why: agentEvidence(finding.evidence.slice(0, 3), finding, names)
   };
 }
 function coverageOf(report) {
@@ -37245,6 +37264,7 @@ function leakReportView(report, input2) {
   if (wanted.length === 0) {
     throw new AgentToolError(`Unknown section. Use one of: ${Object.keys(REPORT_SECTIONS).join(", ")}.`);
   }
+  const names = findingNames(report);
   const sections = {};
   for (const [name, key] of wanted) {
     const findings = report.sections[key];
@@ -37252,7 +37272,7 @@ function leakReportView(report, input2) {
     const limit = input2.section ? 50 : SECTION_LIMIT;
     sections[name] = {
       count: findings.length,
-      findings: findings.slice(0, limit).map(compactFinding),
+      findings: findings.slice(0, limit).map((finding) => compactFinding(finding, names)),
       ...findings.length > limit && { more: findings.length - limit }
     };
   }
@@ -37272,7 +37292,7 @@ function leakReportView(report, input2) {
     sections,
     set_aside: report.setAside.map((finding) => ({
       series_key: finding.seriesKey,
-      merchant: finding.merchant,
+      merchant: agentMerchantName(finding.merchant),
       your_decision: finding.decision
     }))
   };
@@ -37289,7 +37309,7 @@ function listRecurringView(report) {
   const items = groups.flatMap(
     ([type, findings]) => findings.filter((finding) => finding.status !== "inactive" && finding.status !== "historical").filter((finding) => !seen.has(finding.id) && seen.add(finding.id)).map((finding) => ({
       series_key: finding.seriesKey,
-      merchant: finding.merchant,
+      merchant: agentMerchantName(finding.merchant),
       type,
       cadence: finding.cadence ?? null,
       monthly: finding.monthlyEquivalent,
@@ -37330,10 +37350,11 @@ function explainFindingView(report, seriesKey2) {
   );
   const finding = inSections.length > 0 ? report.sections[inSections[0]].find((f) => f.seriesKey === seriesKey2) : report.setAside.find((f) => f.seriesKey === seriesKey2);
   if (!finding) throw unknownSeries(seriesKey2);
+  const names = findingNames(report);
   return {
-    ...compactFinding(finding),
+    ...compactFinding(finding, names),
     shown_in: inSections.map((key) => sectionNames[key]),
-    why: finding.evidence,
+    why: agentEvidence(finding.evidence, finding, names),
     average_charge: finding.averageAmount,
     total_seen: finding.historicalTotal,
     ...finding.priceHistory && {
@@ -37347,7 +37368,7 @@ function explainFindingView(report, seriesKey2) {
     transactions: finding.transactions.slice(0, EVIDENCE_TRANSACTION_LIMIT).map((txn) => ({
       date: txn.date,
       amount: txn.amount,
-      merchant: txn.merchant
+      merchant: agentMerchantName(txn.merchant)
     })),
     ...finding.transactions.length > EVIDENCE_TRANSACTION_LIMIT && {
       more_transactions: finding.transactions.length - EVIDENCE_TRANSACTION_LIMIT
@@ -37440,7 +37461,7 @@ async function importCsv(store, input2) {
     );
     candidates = parsed.rows.map((row, index) => {
       const out = outputs[index];
-      if (row.ambiguous) directionGuessed.push(out.merchant);
+      if (row.ambiguous) directionGuessed.push(agentMerchantName(out.merchant));
       return {
         date: row.date,
         amount: out.amount,
@@ -37533,7 +37554,12 @@ function merchantsNeedingCategory(transactions) {
     entry.total = round2(entry.total + Math.abs(txn.amount));
     byMerchant.set(txn.merchant, entry);
   }
-  return [...byMerchant.values()].sort((a, b) => b.total - a.total).slice(0, 25);
+  return [...byMerchant.values()].sort((a, b) => b.total - a.total).slice(0, 25).map((entry) => ({ ...entry, merchant: agentMerchantName(entry.merchant) }));
+}
+function fromNamedMerchant(transactions, askedKey) {
+  const exact = transactions.filter((txn) => engine2.merchantKey(txn.merchant) === askedKey);
+  if (exact.length > 0) return exact;
+  return transactions.filter((txn) => engine2.merchantKey(agentMerchantName(txn.merchant)) === askedKey);
 }
 function buildReport(store, asOf2) {
   const transactions = store.transactions();
@@ -37594,8 +37620,8 @@ function setDecision(store, input2) {
   return { series_key: seriesKey2, decision, effect: DECISION_EFFECTS[decision] };
 }
 function categorizeMerchant(store, input2) {
-  const merchantKey3 = engine2.merchantKey(input2.merchant);
-  if (!merchantKey3) throw new AgentToolError("merchant is required.");
+  const askedKey = engine2.merchantKey(input2.merchant);
+  if (!askedKey) throw new AgentToolError("merchant is required.");
   if (!engine2.CATEGORIES.includes(input2.category)) {
     throw new AgentToolError(`category must be one of: ${engine2.CATEGORIES.join(", ")}.`);
   }
@@ -37603,7 +37629,9 @@ function categorizeMerchant(store, input2) {
     throw new AgentToolError("kind must be expense, income, transfer or refund.");
   }
   const kind = input2.kind;
-  const fromMerchant = store.transactions().filter((txn) => engine2.merchantKey(txn.merchant) === merchantKey3);
+  const fromMerchant = fromNamedMerchant(store.transactions(), askedKey);
+  const merchantKey3 = fromMerchant[0] ? engine2.merchantKey(fromMerchant[0].merchant) : askedKey;
+  const matched = new Set(fromMerchant.map((txn) => txn.id));
   if (kind && fromMerchant.length > 0 && !fromMerchant.some((txn) => KINDS_BY_FLOW[txn.flowType].has(kind))) {
     throw new AgentToolError(
       `"${kind}" does not fit this merchant: its transactions are money ${fromMerchant[0].flowType === "outflow" ? "out" : "in"}.`
@@ -37617,7 +37645,7 @@ function categorizeMerchant(store, input2) {
   let updated = 0;
   let kindSkipped = 0;
   const transactions = store.transactions().map((txn) => {
-    if (engine2.merchantKey(txn.merchant) !== merchantKey3) return txn;
+    if (!matched.has(txn.id)) return txn;
     updated += 1;
     const kindFits = !input2.kind || KINDS_BY_FLOW[txn.flowType].has(input2.kind);
     if (!kindFits) kindSkipped += 1;
