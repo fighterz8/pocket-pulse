@@ -37246,7 +37246,7 @@ function compactFinding(finding, names = /* @__PURE__ */ new Map()) {
     },
     ...finding.amountsVary && { amounts_vary: true },
     ...finding.duplicateOf && { looks_like: finding.duplicateOf },
-    ...finding.decision && { your_decision: finding.decision },
+    ...finding.decision && { your_decision: DECISION_WORDS[finding.decision] },
     why: agentEvidence(finding.evidence.slice(0, 3), finding, names)
   };
 }
@@ -37297,7 +37297,7 @@ function leakReportView(report, input2) {
     set_aside: report.setAside.map((finding) => ({
       series_key: finding.seriesKey,
       merchant: agentMerchantName(finding.merchant),
-      your_decision: finding.decision
+      your_decision: finding.decision && DECISION_WORDS[finding.decision]
     }))
   };
 }
@@ -37318,7 +37318,7 @@ function listRecurringView(report) {
       cadence: finding.cadence ?? null,
       monthly: finding.monthlyEquivalent,
       status: finding.status,
-      ...finding.decision && { your_decision: finding.decision }
+      ...finding.decision && { your_decision: DECISION_WORDS[finding.decision] }
     }))
   );
   items.sort((a, b) => b.monthly - a.monthly);
@@ -37384,6 +37384,11 @@ var DECISION_STATUSES = {
   leak: "leak",
   hide: "dismissed",
   undo: null
+};
+var DECISION_WORDS = {
+  essential: "needed",
+  leak: "leak",
+  dismissed: "hide"
 };
 var DECISION_EFFECTS = {
   needed: "No longer treated as a leak. Cost increases are still flagged.",
